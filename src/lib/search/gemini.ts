@@ -5,13 +5,12 @@ import {
   SEARCH_LIMITS,
   validateSearchFilters,
   type SearchFilters,
-  type SearchIssue,
 } from "./schema";
 
-// Pin one free-tier model. No paid fallback, tools, grounding, or candidate profiles.
 export const GEMINI_MODEL = "gemini-3.5-flash-lite";
-// Include first-connection setup and provider latency, not just a warm response.
-export const GEMINI_TIMEOUT_MS = 15000;
+export const GEMINI_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_LENGTH = 65_536;
+const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
 export type GeminiErrorCode =
   "configuration" | "input" | "timeout" | "unavailable" | "invalid_response";
@@ -26,13 +25,171 @@ export class GeminiError extends Error {
   }
 }
 
-export function assertGeminiConfigured() {
-  if (!process.env.GEMINI_API_KEY?.trim()) {
+type InterpreterOptions = {
+  fetch?: typeof globalThis.fetch;
+  getApiKey?: () => string | undefined;
+  timeoutMs?: number;
+};
+
+function requireApiKey(value: string | undefined) {
+  const apiKey = value?.trim();
+  if (!apiKey) {
     throw new GeminiError(
       "configuration",
       "Search interpretation is not configured.",
     );
   }
+  return apiKey;
+}
+
+export function assertGeminiConfigured() {
+  requireApiKey(process.env.GEMINI_API_KEY);
+}
+
+export function createGeminiInterpreter(options: InterpreterOptions = {}) {
+  const getApiKey = options.getApiKey ?? (() => process.env.GEMINI_API_KEY);
+
+  return async function interpret(brief: string): Promise<SearchFilters> {
+    if (
+      typeof brief !== "string" ||
+      !brief.trim() ||
+      brief.length > SEARCH_LIMITS.maxBriefLength
+    ) {
+      throw new GeminiError(
+        "input",
+        `Enter a brief of 1–${SEARCH_LIMITS.maxBriefLength} characters.`,
+      );
+    }
+
+    const apiKey = requireApiKey(getApiKey());
+    const response = await requestInterpretation(brief.trim(), apiKey, options);
+    const output = parseModelOutput(response);
+    const filters = validateSearchFilters(output);
+    if (!filters) {
+      throw new GeminiError(
+        "invalid_response",
+        "The search provider returned unsupported filter values.",
+      );
+    }
+    return guardRequirements(brief, filters);
+  };
+}
+
+export const interpretBrief = createGeminiInterpreter();
+
+function requestBody(brief: string) {
+  return JSON.stringify({
+    systemInstruction: { parts: [{ text: SEARCH_SYSTEM_PROMPT }] },
+    contents: [{ role: "user", parts: [{ text: JSON.stringify({ brief }) }] }],
+    generationConfig: {
+      candidateCount: 1,
+      maxOutputTokens: 1536,
+      thinkingConfig: { thinkingLevel: "MINIMAL", includeThoughts: false },
+      responseFormat: { text: { mimeType: "APPLICATION_JSON" } },
+    },
+  });
+}
+
+async function requestInterpretation(
+  brief: string,
+  apiKey: string,
+  {
+    fetch = globalThis.fetch,
+    timeoutMs = GEMINI_TIMEOUT_MS,
+  }: InterpreterOptions,
+) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(GEMINI_URL, {
+      method: "POST",
+      cache: "no-store",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: requestBody(brief),
+    });
+    if (!response.ok) throw providerError(response.status);
+
+    const text = await response.text();
+    controller.signal.throwIfAborted();
+    return text;
+  } catch (error) {
+    if (error instanceof GeminiError) throw error;
+    if (controller.signal.aborted) {
+      throw new GeminiError(
+        "timeout",
+        "Search interpretation timed out. Try again.",
+      );
+    }
+    // Raw network errors can include credentials.
+    throw providerError();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function providerError(status?: number) {
+  if (status === 401 || status === 403) {
+    return new GeminiError(
+      "configuration",
+      "The search provider could not authorize this configuration.",
+    );
+  }
+  return new GeminiError(
+    "unavailable",
+    status === 429
+      ? "The free model quota is temporarily unavailable. Try again later."
+      : "Search interpretation is temporarily unavailable. Try again later.",
+  );
+}
+
+type ProviderPayload = {
+  candidates?: {
+    finishReason?: string;
+    content?: { parts?: { text?: string; thought?: boolean }[] };
+  }[];
+  promptFeedback?: { blockReason?: string };
+};
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new GeminiError(
+      "invalid_response",
+      "The search provider returned an invalid interpretation.",
+    );
+  }
+}
+
+function parseModelOutput(text: string): unknown {
+  if (text.length > MAX_RESPONSE_LENGTH) {
+    throw new GeminiError(
+      "invalid_response",
+      "The search provider returned an invalid interpretation.",
+    );
+  }
+
+  const payload = parseJson(text) as ProviderPayload;
+  const candidate = payload?.candidates?.[0];
+  const parts = candidate?.content?.parts;
+  if (
+    payload?.promptFeedback?.blockReason ||
+    candidate?.finishReason !== "STOP" ||
+    !Array.isArray(parts) ||
+    parts.some((part) => !part || typeof part !== "object")
+  ) {
+    throw new GeminiError(
+      "invalid_response",
+      "The search provider could not finish a safe interpretation.",
+    );
+  }
+
+  const output = parts
+    .filter((part) => !part.thought && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("");
+  return parseJson(output);
 }
 
 const unavailableFields = [
@@ -72,7 +229,7 @@ const hostileDirective =
 const optionalWording =
   /\b(?:prefer(?:red|ably)?|optional|ideally|bonus|nice\s+to\s+have)\b/i;
 
-/** A second boundary catches common unsupported requirements omitted by the model. */
+// Catch unsupported requirements the model may have missed.
 function guardRequirements(
   brief: string,
   filters: SearchFilters,
@@ -91,29 +248,25 @@ function guardRequirements(
       ],
     };
   }
+
   const issues = [...filters.issues];
+  const clauses = brief.split(/[,;\n.!?]/);
   for (const field of unavailableFields) {
-    const clauses = brief
-      .split(/[,;\n.!?]/)
-      .filter((clause) => field.pattern.test(clause));
-    if (!clauses.length) continue;
-    const required = clauses.some((clause) => !optionalWording.test(clause));
-    if (
-      issues.some(
-        (issue) =>
-          issue.kind === "unsupported" &&
-          field.pattern.test(issue.text) &&
-          (issue.required || !required),
-      )
-    )
-      continue;
-    const issue: SearchIssue = {
-      text: field.label,
-      kind: "unsupported",
-      required,
-    };
-    issues.push(issue);
+    const mentions = clauses.filter((clause) => field.pattern.test(clause));
+    if (!mentions.length) continue;
+
+    const required = mentions.some((clause) => !optionalWording.test(clause));
+    const alreadyReported = issues.some(
+      (issue) =>
+        issue.kind === "unsupported" &&
+        field.pattern.test(issue.text) &&
+        (issue.required || !required),
+    );
+    if (!alreadyReported) {
+      issues.push({ text: field.label, kind: "unsupported", required });
+    }
   }
+
   if (issues.length > SEARCH_LIMITS.maxIssues) {
     throw new GeminiError(
       "invalid_response",
@@ -122,166 +275,3 @@ function guardRequirements(
   }
   return { ...filters, issues };
 }
-
-type InterpreterOptions = {
-  fetch?: typeof globalThis.fetch;
-  getApiKey?: () => string | undefined;
-  timeoutMs?: number;
-};
-
-type ProviderPayload = {
-  candidates?: {
-    finishReason?: string;
-    content?: { parts?: { text?: string; thought?: boolean }[] };
-  }[];
-  promptFeedback?: { blockReason?: string };
-};
-
-/** Injection is for ordinary mocked tests; the production adapter reads the environment. */
-export function createGeminiInterpreter(options: InterpreterOptions = {}) {
-  return async function interpret(brief: string): Promise<SearchFilters> {
-    if (
-      typeof brief !== "string" ||
-      !brief.trim() ||
-      brief.length > SEARCH_LIMITS.maxBriefLength
-    ) {
-      throw new GeminiError(
-        "input",
-        `Enter a brief of 1–${SEARCH_LIMITS.maxBriefLength} characters.`,
-      );
-    }
-    const apiKey = (
-      options.getApiKey ? options.getApiKey() : process.env.GEMINI_API_KEY
-    )?.trim();
-    if (!apiKey)
-      throw new GeminiError(
-        "configuration",
-        "Search interpretation is not configured.",
-      );
-    const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
-      options.timeoutMs ?? GEMINI_TIMEOUT_MS,
-    );
-    try {
-      const response = await (options.fetch ?? globalThis.fetch)(
-        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-        {
-          method: "POST",
-          cache: "no-store",
-          signal: controller.signal,
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: SEARCH_SYSTEM_PROMPT }] },
-            contents: [
-              {
-                role: "user",
-                parts: [{ text: JSON.stringify({ brief: brief.trim() }) }],
-              },
-            ],
-            generationConfig: {
-              candidateCount: 1,
-              maxOutputTokens: 1536,
-              thinkingConfig: {
-                thinkingLevel: "MINIMAL",
-                includeThoughts: false,
-              },
-              responseFormat: {
-                text: {
-                  mimeType: "APPLICATION_JSON",
-                },
-              },
-            },
-          }),
-        },
-      );
-      if (!response.ok) {
-        if (response.status === 401 || response.status === 403) {
-          throw new GeminiError(
-            "configuration",
-            "The search provider could not authorize this configuration.",
-          );
-        }
-        throw new GeminiError(
-          "unavailable",
-          response.status === 429
-            ? "The free model quota is temporarily unavailable. Try again later."
-            : "Search interpretation is temporarily unavailable. Try again later.",
-        );
-      }
-      const text = await response.text();
-      if (controller.signal.aborted)
-        throw new GeminiError(
-          "timeout",
-          "Search interpretation timed out. Try again.",
-        );
-      if (text.length > 65536)
-        throw new GeminiError(
-          "invalid_response",
-          "The search provider returned an invalid interpretation.",
-        );
-      let payload: ProviderPayload;
-      try {
-        payload = JSON.parse(text) as ProviderPayload;
-      } catch {
-        throw new GeminiError(
-          "invalid_response",
-          "The search provider returned an invalid interpretation.",
-        );
-      }
-      const candidate = payload?.candidates?.[0];
-      if (
-        payload?.promptFeedback?.blockReason ||
-        candidate?.finishReason !== "STOP" ||
-        !Array.isArray(candidate.content?.parts) ||
-        candidate.content.parts.some(
-          (part) => !part || typeof part !== "object",
-        )
-      ) {
-        throw new GeminiError(
-          "invalid_response",
-          "The search provider could not finish a safe interpretation.",
-        );
-      }
-      const output = candidate.content.parts
-        .filter((part) => !part.thought && typeof part.text === "string")
-        .map((part) => part.text)
-        .join("");
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(output);
-      } catch {
-        throw new GeminiError(
-          "invalid_response",
-          "The search provider returned an invalid interpretation.",
-        );
-      }
-      const filters = validateSearchFilters(parsed);
-      if (!filters)
-        throw new GeminiError(
-          "invalid_response",
-          "The search provider returned unsupported filter values.",
-        );
-      return guardRequirements(brief, filters);
-    } catch (error) {
-      if (error instanceof GeminiError) throw error;
-      if (controller.signal.aborted)
-        throw new GeminiError(
-          "timeout",
-          "Search interpretation timed out. Try again.",
-        );
-      // Do not expose raw provider errors: URLs, request bodies and credentials can be included.
-      throw new GeminiError(
-        "unavailable",
-        "Search interpretation is temporarily unavailable. Try again later.",
-      );
-    } finally {
-      clearTimeout(timeout);
-    }
-  };
-}
-
-export const interpretBrief = createGeminiInterpreter();

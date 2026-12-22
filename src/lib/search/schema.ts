@@ -226,22 +226,14 @@ function locationMatches(location: SearchLocation, condition: SearchLocation) {
   );
 }
 
-function arrayOf<T>(
+function parseDistinctList<T>(
   value: unknown,
   parse: (item: unknown) => T | null,
 ): T[] | null {
-  if (
-    !Array.isArray(value) ||
-    !value.length ||
-    value.length > SEARCH_LIMITS.maxCriteria
-  )
-    return null;
-  const result = value.map(parse);
-  if (result.some((item) => item === null)) return null;
+  const items = parseList(value, SEARCH_LIMITS.maxCriteria, parse);
+  if (!items?.length) return null;
   return [
-    ...new Map(
-      result.map((item) => [JSON.stringify(item), item as T]),
-    ).values(),
+    ...new Map(items.map((item) => [JSON.stringify(item), item])).values(),
   ];
 }
 
@@ -390,7 +382,7 @@ function parseCriteria(value: unknown): SearchCriteria | null {
   }
   for (const key of ["locations", "excludeLocations"] as const) {
     if (key in value) {
-      const parsed = arrayOf(value[key], parseLocation);
+      const parsed = parseDistinctList(value[key], parseLocation);
       if (!parsed) return null;
       result[key] = parsed;
     }
@@ -400,12 +392,12 @@ function parseCriteria(value: unknown): SearchCriteria | null {
     result.openToWork = value.openToWork;
   }
   if ("experience" in value) {
-    const parsed = arrayOf(value.experience, parseExperience);
+    const parsed = parseDistinctList(value.experience, parseExperience);
     if (!parsed) return null;
     result.experience = parsed;
   }
   if ("education" in value) {
-    const parsed = arrayOf(value.education, parseEducation);
+    const parsed = parseDistinctList(value.education, parseEducation);
     if (!parsed) return null;
     result.education = parsed;
   }
@@ -456,85 +448,74 @@ function parseCriteria(value: unknown): SearchCriteria | null {
 }
 
 function criterionCount(criteria: SearchCriteria): number {
-  return Object.entries(criteria).reduce((total, [key, value]) => {
-    if (key === "experience" || key === "education") {
-      return (
-        total +
-        (value as (SearchExperience | SearchEducation)[]).reduce(
-          (sum, row) =>
-            sum +
-            Object.entries(row).reduce(
-              (count, [field, item]) =>
-                count +
-                (field === "exclude"
-                  ? 0
-                  : Array.isArray(item)
-                    ? item.length
-                    : 1),
-              0,
-            ),
-          0,
-        )
-      );
+  const { experience = [], education = [], ...fields } = criteria;
+  let count = 0;
+  for (const value of Object.values(fields)) {
+    count += Array.isArray(value) ? value.length : 1;
+  }
+  for (const row of [...experience, ...education]) {
+    for (const [field, value] of Object.entries(row)) {
+      if (field !== "exclude") count += Array.isArray(value) ? value.length : 1;
     }
-    if (key === "locations" || key === "excludeLocations")
-      return total + (value as SearchLocation[]).length;
-    return total + (Array.isArray(value) ? value.length : 1);
-  }, 0);
+  }
+  return count;
 }
 
-/** Closed-schema validation is shared by model output and editable/saved filters. */
-export function validateSearchFilters(value: unknown): SearchFilters | null {
-  if (
-    !record(value, new Set(["version", "anyOf", "preferred", "issues"])) ||
-    value.version !== 1
-  )
+const issueKeys = new Set(["text", "kind", "required"]);
+const filterKeys = new Set(["version", "anyOf", "preferred", "issues"]);
+
+function parseIssue(value: unknown): SearchIssue | null {
+  if (!record(value, issueKeys)) return null;
+  const { text, kind, required } = value;
+  if (typeof text !== "string" || !text.trim() || text.length > 300)
     return null;
   if (
-    !Array.isArray(value.anyOf) ||
-    value.anyOf.length > SEARCH_LIMITS.maxBranches ||
-    !Array.isArray(value.preferred) ||
-    value.preferred.length > SEARCH_LIMITS.maxCriteria ||
-    !Array.isArray(value.issues) ||
-    value.issues.length > SEARCH_LIMITS.maxIssues
+    kind !== "unsupported" &&
+    kind !== "ambiguous" &&
+    kind !== "contradictory"
   )
     return null;
-  const anyOf = value.anyOf.map(parseCriteria);
-  const preferred = value.preferred.map(parseCriteria);
-  if (
-    anyOf.some((item) => item === null) ||
-    preferred.some((item) => item === null)
-  )
-    return null;
-  const criteria = [...anyOf, ...preferred] as SearchCriteria[];
-  if (
-    criteria.reduce((sum, item) => sum + criterionCount(item), 0) >
-    SEARCH_LIMITS.maxCriteria
-  )
-    return null;
-  const issues: SearchIssue[] = [];
-  for (const issue of value.issues) {
-    if (
-      !record(issue, new Set(["text", "kind", "required"])) ||
-      typeof issue.text !== "string" ||
-      !issue.text.trim() ||
-      issue.text.length > 300 ||
-      !["unsupported", "ambiguous", "contradictory"].includes(
-        issue.kind as string,
-      ) ||
-      typeof issue.required !== "boolean"
-    )
-      return null;
-    issues.push({
-      text: issue.text.trim(),
-      kind: issue.kind as SearchIssue["kind"],
-      required: issue.required,
-    });
+  if (typeof required !== "boolean") return null;
+  return { text: text.trim(), kind, required };
+}
+
+function parseList<T>(
+  value: unknown,
+  limit: number,
+  parse: (item: unknown) => T | null,
+): T[] | null {
+  if (!Array.isArray(value) || value.length > limit) return null;
+  const items: T[] = [];
+  for (const item of value) {
+    const parsed = parse(item);
+    if (parsed === null) return null;
+    items.push(parsed);
   }
-  return {
-    version: 1,
-    anyOf: anyOf as SearchCriteria[],
-    preferred: preferred as SearchCriteria[],
-    issues,
-  };
+  return items;
+}
+
+// Model output, user edits and saved searches share the same validation.
+export function validateSearchFilters(value: unknown): SearchFilters | null {
+  if (!record(value, filterKeys) || value.version !== 1) return null;
+
+  const anyOf = parseList(
+    value.anyOf,
+    SEARCH_LIMITS.maxBranches,
+    parseCriteria,
+  );
+  const preferred = parseList(
+    value.preferred,
+    SEARCH_LIMITS.maxCriteria,
+    parseCriteria,
+  );
+  const issues = parseList(value.issues, SEARCH_LIMITS.maxIssues, parseIssue);
+  if (!anyOf || !preferred || !issues) return null;
+
+  const total = [...anyOf, ...preferred].reduce(
+    (sum, criteria) => sum + criterionCount(criteria),
+    0,
+  );
+  if (total > SEARCH_LIMITS.maxCriteria) return null;
+
+  return { version: 1, anyOf, preferred, issues };
 }
